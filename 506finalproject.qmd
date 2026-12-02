@@ -1,0 +1,391 @@
+---
+title: "506finalproject_data_check"
+format: html
+editor: visual
+---
+
+## STEP 1 : Data import and pre-check (whether each education group has enough samples)
+
+```{r}
+library(tidyverse)
+library(haven)
+
+gss <- read_dta("C:/Users/dell/Desktop/506 Final Project/GSS_stata/GSS_stata/gss7224_r3a.dta")
+
+```
+
+```{r}
+#Filter the GSS data for the years 2010, 2012, 2014, 2016, 2018, 2021, 2022, and 2024, and count the number of people in each answer category of CONSCI for each year.
+gss %>%
+  filter(year %in% c(2010, 2012, 2014, 2016,
+                     2018, 2021, 2022, 2024)) %>%
+  count(year, as_factor(consci), name = "n") %>%
+  print(n = Inf)
+```
+
+```{r}
+#Convert labeled CONSCI and DEGREE into text labels.
+#Keep only the three valid confidence answers and exclude missing or specific reserved-code education answers.
+#Set “a great deal” as high_confidence = 1, and “only some” and “hardly any” as 0.
+#Summarize total numbers, number of high-confidence responses, number of other responses, and the proportion of high confidence by year and education level.
+
+education_counts <- gss %>%
+  filter(
+    year %in% c(2010, 2012, 2014, 2016,
+                2018, 2021, 2022, 2024)
+  ) %>%
+  mutate(
+    confidence = as.character(as_factor(consci)),
+    education = as.character(as_factor(degree))
+  ) %>%
+  filter(
+    confidence %in% c(
+      "a great deal", "only some", "hardly any"
+    ),
+    !is.na(education),
+    !education %in% c(
+      "iap", "don't know", "no answer"
+    )
+  ) %>%
+  mutate(
+    high_confidence = as.integer(
+      confidence == "a great deal"
+    )
+  ) %>%
+  group_by(year, education) %>%
+  summarise(
+    n = n(),
+    n_high = sum(high_confidence),
+    n_other = n - n_high,
+    high_confidence_rate = mean(high_confidence),
+    .groups = "drop"
+  ) %>%
+  arrange(year, education)
+
+print(education_counts, n = Inf)
+```
+
+The proportions here are unweighted and haven’t been adjusted for age or gender. It’s used to check if there are enough samples in each education group.
+
+## STEP 2 : Create the raw base table for formal analysis and check for missing and special labels
+
+```{r}
+#Select eight years from the GSS, and keep the variables that will be used in the formal analysis
+project_years <- c(2010, 2012, 2014, 2016,
+                   2018, 2021, 2022, 2024)
+
+analysis_raw <- gss %>%
+  filter(year %in% project_years) %>%
+  select(year,consci,degree,age,sex,wtssnrps,vpsu,vstrat)
+
+glimpse(analysis_raw)
+analysis_raw %>% count(year)
+```
+
+```{r}
+#Count the missing values of each variable by year, and check if there are any non-positive weights
+analysis_raw %>%
+  group_by(year) %>%
+  summarise(
+    n_raw = n(),
+    across(
+      c(consci, degree, age, sex, wtssnrps, vpsu, vstrat),
+      ~ sum(is.na(.x)),
+      .names = "missing_{.col}"
+    ),     #Repeat the same missing value statistics for the listed variables
+    nonpositive_wt = sum(wtssnrps <= 0, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+##Verify answer tags of sex
+analysis_raw %>%
+  count(year, sex = haven::as_factor(sex), name = "n")
+```
+
+## STEP 3 : Set up formal analysis data and check the cleaning results
+
+```{r}
+#Filter out valid analysis samples
+analysis_data <- analysis_raw %>%
+  filter(             
+    consci %in% 1:3,
+    degree %in% 0:4,
+    sex %in% c(1, 2),
+    !is.na(age),
+    !is.na(wtssnrps),
+    wtssnrps > 0,
+    !is.na(vpsu),
+    !is.na(vstrat)
+  ) %>%
+  mutate(             
+    high_confidence = as.integer(consci == 1),
+    education = factor(
+      as.numeric(degree),
+      levels = 0:4,
+      labels = c(
+        "Less than high school",
+        "High school",
+        "Associate/junior college",
+        "Bachelor's degree",
+        "Graduate degree"
+      )
+    ),
+    sex = factor(
+      as.numeric(sex),
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    ),
+    year = factor(year)
+  ) %>%
+  select(
+    year, high_confidence, education, age, sex,
+    wtssnrps, vpsu, vstrat
+  )
+```
+
+`filter()` keeps only valid results, education, and gender codes, and exclude records with missing age, missing weight, or missing sampling design information.
+
+`mutate()` keeps `CONSCI = 1` as high confidence (1), and `CONSCI = 2` or `3` as other responses (0); at the same time, recode education and gender into category labels that are easier for table reading and modeling, and set the year as a categorical variable.
+
+```{r}
+#Check the amount of data entering the analysis each year
+analysis_data %>%
+  count(year, name = "n_analysis")
+```
+
+```{r}
+#Check the sample size and unweighted high confidence proportion for each year × education group
+analysis_data %>%
+  group_by(year, education) %>%
+  summarise(
+    n = n(),
+    n_high = sum(high_confidence),
+    n_other = sum(high_confidence == 0),
+    rate_unweighted = mean(high_confidence),
+    .groups = "drop"
+  )
+```
+
+## STEP 4 : Set up the survey design and select the analysis samples (calculate weighted proportions)
+
+```{r}
+library(survey)
+
+survey_data <- analysis_raw %>%
+  mutate(
+    year = factor(year),
+    high_confidence = case_when(
+      consci == 1 ~ 1,
+      consci %in% c(2, 3) ~ 0,
+      TRUE ~ NA_real_
+    ),
+    education = factor(
+      as.numeric(degree),
+      levels = 0:4,
+      labels = c(
+        "Less than high school",
+        "High school",
+        "Associate/junior college",
+        "Bachelor's degree",
+        "Graduate degree"
+      )
+    ),
+    sex = factor(
+      as.numeric(sex),
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    )
+  )
+
+#svydesign() marks the analysis data as complex survey data.
+gss_design <- svydesign(
+  ids = ~interaction(year, vpsu),
+  strata = ~interaction(year, vstrat),
+  weights = ~wtssnrps,
+  data = survey_data,
+  nest = TRUE
+)
+
+#Select an analysis sample from the subjects with an already established survey design where results, education, age, and gender are all available.
+analysis_design <- subset(
+  gss_design,
+  !is.na(high_confidence) &
+    !is.na(education) &
+    !is.na(age) &
+    !is.na(sex)
+)
+
+#'svyby()' calculates a weighted high confidence ratio by year and education group, providing standard errors and confidence intervals. 
+weighted_rates <- svyby(
+  ~high_confidence,
+  ~year + education,
+  design = analysis_design,
+  FUN = svymean,
+  vartype = c("se", "ci"),
+  na.rm = TRUE
+)
+
+weighted_rates
+```
+
+'svydesign()' marks the analysis data as complex sampling survey data:
+
+- ids specifies the PSU (Primary Sampling Unit). GSS defines `vpsu` as the PSU identifier. Combining it with `year` gives each year-specific PSU a distinct ID in the pooled data.
+
+- strata specifies hierarchical variables. GSS defines `vstrat` as the variance-estimation stratum variable. Combining it with `year` gives each year-specific stratum a distinct ID in the pooled data.
+
+- weights: Specify the survey weight. Combine years with PSU and hierarchical variables to identify sampling units for different years.
+
+- nest = TRUE tells the survey that PSU coding is used internally within the hierarchy.
+
+'svyby()' calculates a weighted high confidence ratio by year and education group, providing standard errors and confidence intervals.
+
+- \~high_confidence: The variable to be estimated.
+
+- \~year + education: Calculates the results of the education group for each year separately.
+
+- svymean: estimate the survey-weighted mean of the binary variable; For 0/1 results, the mean is the weighted ratio.
+
+- vartype = c("se", "ci"): calculates both standard error and confidence interval.
+
+The weighted table contains 40 groups, indicating that the × education group successfully calculated proportions and confidence intervals each year.
+
+A preliminary model is: the proportion of high confidence among undergraduates and graduate students is usually higher than that of the high school group; however, differences between groups and changes over year are not entirely smooth, and the intervals for the low-education group are also wider.
+
+For now, consider these as descriptive results; Whether there are educational differences that change over year should be tested by the interaction terms in the model.
+
+## STEP 5 : Fitting a survey-weighted logistic model and testing interaction terms
+
+```{r}
+#Control for age and gender and test the education × year interaction
+model_interaction <- svyglm(
+  high_confidence ~ education * year + age + sex,
+  design = analysis_design,
+  family = quasibinomial()
+)
+
+summary(model_interaction)
+
+#Joint Wald test of the interaction between education and year
+regTermTest(
+  model_interaction,
+  ~ education:year
+)
+```
+
+`svyglm()` uses the previously established GSS survey design to estimate the model;
+
+`quasibinomial()` is suitable for survey-weighted logistic regression with a binary outcome.
+
+`regTermTest()` tests whether all the education × year interaction terms are jointly zero, which directly corresponds to the question of whether educational differences change over time.
+
+The main test result is: the joint Wald test for the education × year interaction terms (F(28, 2694)=1.28, p=0.149). At the commonly used 0.05 significance level, the data does not provide enough evidence to suggest that the probability of high confidence changes differently over time across education groups.
+
+## STEP 6 : Draw the unadjusted weighted ratio
+
+```{r}
+weighted_rates <- weighted_rates %>%
+  mutate(year_num = as.integer(as.character(year)))
+
+ggplot(
+  weighted_rates,
+  aes(
+    x = year_num,
+    y = high_confidence,
+    color = education,
+    group = education
+  )
+) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = ci_l, ymax = ci_u), width = 0.25) +
+  scale_x_continuous(breaks = sort(unique(weighted_rates$year_num))) +
+  scale_y_continuous(
+    labels = scales::label_percent(accuracy = 1),
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "Confidence in the Scientific Community by Education",
+    x = "Survey year",
+    y = "Weighted proportion reporting a great deal of confidence",
+    color = "Education",
+    caption = "Points show weighted proportions; bars show 95% design-based confidence intervals. Estimates are not adjusted for age or sex."
+  ) +
+  theme_minimal()
+```
+
+## STEP 7 : Using a regression model to estimate the predicted probabilities for each education group when age and gender are the same.
+
+In the same year, make everyone's education category change sequentially into the five education groups, keeping their age and gender actual values, and then compare the model's predicted high-confidence probabilities. This way, the differences between groups are less likely to be explained by variations in age and gender. The regression predictions are still model estimates, not the causal effect of actually changing a person's education level.
+
+```{r}
+#Calculate the age- and gender-adjusted predicted probability
+library(marginaleffects)
+
+adjusted_probs <- avg_predictions(
+  model_interaction,
+  newdata = analysis_design$variables,
+  variables = list(
+    education = levels(analysis_design$variables$education)
+  ),
+  by = c("year", "education"),
+  wts = "wtssnrps",
+  type = "response",
+  vcov = "unconditional",
+  df = df.residual(model_interaction)
+)
+
+adjusted_probs
+```
+
+`avg_predictions()` first calculates predicted probabilities using the model and then averages them for the selected population. This step uses the previously fitted `model_interaction` to calculate predicted probabilities, rather than refitting the model.
+
+- newdata = analysis_design\$variables: provides the analysis sample data used for making model predictions.
+
+- variables = list(education = levels(...)): for each year’s sample, sets education to the five education categories to calculate the corresponding predictions. When comparing different education groups, information like age and gender in the model comes from the same year’s sample.
+
+- by = c("year", "education"): aggregates predictions by year and education group, so there are 8 × 5 = 40 groups.
+
+- wts = "wtssnrps": uses GSS weights to take a weighted average of predicted probabilities.
+
+- type = "response": converts the logistic model’s log-odds into probabilities between 0 and 1, which are easier to interpret.
+
+- vcov and df: used to calculate uncertainty, standard errors, and confidence intervals; therefore, the output intervals are for the model predictions, not the intervals directly calculated from observed proportions in each group as in the previous figure.
+
+```{r}
+adjusted_probs <- adjusted_probs %>%
+  mutate(year_num = as.integer(as.character(year)))
+
+ggplot(
+  adjusted_probs,
+  aes(
+    x = year_num,
+    y = estimate,
+    color = education,
+    group = education
+  )
+) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(
+    aes(ymin = conf.low, ymax = conf.high),
+    width = 0.25
+  ) +
+  scale_x_continuous(breaks = project_years) +
+  scale_y_continuous(
+    labels = scales::label_percent(accuracy = 1),
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "Age- and Sex-Adjusted Confidence in the Scientific Community",
+    x = "Survey year",
+    y = "Adjusted predicted probability of reporting a great deal of confidence",
+    color = "Education",
+    caption = "Predictions are standardized to each year's age and sex distribution and averaged using WTSSNRPS. Error bars show 95% confidence intervals."
+  ) +
+  theme_minimal()
+```
+
+Age- and sex-adjusted predicted probabilities were close to the corresponding survey-weighted proportions, suggesting that adjustment for age and sex had little effect on the estimated pattern. From 2010 to 2024, the adjusted probability declined from 37.8% to 29.5% among respondents with a high school education, from 42.9% to 35.2% among those with an associate or junior college education, from 53.2% to 41.6% among those with a bachelor’s degree, and from 61.6% to 57.2% among those with a graduate degree. The estimate for respondents with less than a high school education was nearly unchanged (35.9% in 2010 and 35.8% in 2024).
