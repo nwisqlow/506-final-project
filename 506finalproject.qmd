@@ -215,6 +215,10 @@ weighted_rates <- svyby(
 weighted_rates
 ```
 
+- **`svydesign()`** — I used `WTSSNRPS` as the survey weight and paired `vpsu` and `vstrat` with survey year so that repeated identifiers were treated separately across years.
+
+- **`svyby()` with `svymean()`** — `svyby()` applies `svymean()` within each of the 40 year-by-education groups. Because `high_confidence` is coded 0 or 1, its weighted mean is the proportion reporting “a great deal” of confidence. I requested a design-based 95% confidence interval for each estimate.
+
 I used WTSSNRPS as the survey weight and paired the GSS sampling unit (`vpsu`) and stratum (`vstrat`) identifiers with year. The weighted mean of the binary outcome gives the proportion reporting “a great deal” of confidence. The output includes design-based 95% confidence intervals for all 40 year-by-education groups.
 
 Respondents with graduate degrees had the highest weighted proportion of high confidence in all eight survey years. These estimates describe the observed responses before adjustment for age and sex.
@@ -295,6 +299,10 @@ adjusted_probs <- avg_predictions(
 
 adjusted_probs
 ```
+
+- `avg_predictions()` — With `variables = list(education = ...)`, I get a prediction for each respondent at each education level, keeping that respondent’s age and sex fixed.
+
+- `by` and `wts` — `by = c("year", "education")` sets the groups over which I average the predictions. `wts = "wtssnrps"` makes those averages survey-weighted.
 
 The confidence intervals in this plot are for the model-based predictions.
 
